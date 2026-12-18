@@ -198,6 +198,7 @@ def MP_set_rotation_for_all_bones(armature_selector, mediapipe_output):
             bone.set_bone_rotation_around_world_space_vector([1, 0, 0], ease_in_out_lerp(0, -30, rotation_list[def_constants.MP_SHOULDER_L_ROTATION][def_constants.Z] / 0.2))
         else:
             bone.set_bone_rotation_around_world_space_vector([1, 0, 0], -30)
+        bone.insert_rotation_to_current_keyframe()
     if mediapipe_output[def_constants.MP_SHOULDER_R][def_constants.PRESENCE] > 0.5 and armature_selector.shoulder_R:
         bone = def_Bone.Bone(bone_name=armature_selector.shoulder_R, armature_name=armature_selector.target_armature.name)
         if rotation_list[def_constants.MP_SHOULDER_R_ROTATION][def_constants.Z] > 0:
@@ -206,6 +207,7 @@ def MP_set_rotation_for_all_bones(armature_selector, mediapipe_output):
             bone.set_bone_rotation_around_world_space_vector([1, 0, 0], ease_in_out_lerp(0, -30, rotation_list[def_constants.MP_SHOULDER_R_ROTATION][def_constants.Z] / 0.2))
         else:
             bone.set_bone_rotation_around_world_space_vector([1, 0, 0], -30)
+        bone.insert_rotation_to_current_keyframe()
     
     # Rotate Neck
     if mediapipe_output[def_constants.MP_HEAD_L][def_constants.PRESENCE] > 0.5 and armature_selector.neck and mediapipe_output[def_constants.MP_HEAD_R][def_constants.PRESENCE] > 0.5:

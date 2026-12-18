@@ -8,15 +8,12 @@ This is a Blender addon that helps you capture motions in a video and copy the m
 
 You can simply download this .zip file and select it through Edit -> Preferences -> Add-ons -> Install.
 
-However, this addon requires the cv2 and mediapipe libraries. There are several ways to do this. You can open the "installations.py" included in Blender and run it. If this doesn't work, you can try the following ways:
+This addon requires the mediapipe library (which includes cv2) and a pose model. After enabling the addon, select an armature, open the "Pose Capture" tab in the "data" properties and click "Install Dependencies". Blender freezes for a short while during the download. You can also open the included "installations.py" in Blender and run it.
 
-* Other Ways: 
-    - Create Conda Environment: https://medium.com/@yunqiguo/install-mediapipe-in-blender-d75177123410
-        - python version: 3.9, blender version: 3.0
-        - pip install mediapipe (version 0.10.5)
-        - pip install opencv-python
-        - link python environment to blender python directory
-      
+The libraries are installed into your Blender user folder, so this also works when Blender itself is read-only (for example the snap package) and does not need administrator rights.
+
+* Tested with Blender 5.3.1 and mediapipe 1.4.0 on Ubuntu 26.04.
+* On Ubuntu you can install Blender with `sudo snap install blender --classic`
 
 ### How to use
 ##### Step 1.  Select your armature and  retargeting bones.

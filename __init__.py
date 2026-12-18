@@ -24,6 +24,7 @@ import sys
 # imp.reload(execute)
 # from execute import read_video_and_set_pose
 
+from . import installations
 from . execute_file import read_video_and_set_pose
 
 
@@ -54,6 +55,20 @@ class OpenMP4File(bpy.types.Operator):
     def invoke(self, context, event):
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
+
+class InstallDependencies(bpy.types.Operator):
+    """Download MediaPipe, OpenCV and the pose model (Blender freezes until it is done)"""
+    bl_idname = "object.pose_capture_install"
+    bl_label = "Install Dependencies"
+
+    def execute(self, context):
+        try:
+            installations.install()
+        except Exception as e:
+            self.report({'ERROR'}, "Installation failed, see the terminal for details: " + str(e))
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Pose Capture dependencies installed")
+        return {'FINISHED'}
 
 class ArmatureSelector(bpy.types.PropertyGroup):
     target_armature: bpy.props.PointerProperty(
@@ -97,6 +112,10 @@ class FileSelectorPanel(bpy.types.Panel):
         layout = self.layout
         armature_selector = context.scene.armature_selector
         
+        if not installations.is_installed():
+            layout.operator("object.pose_capture_install")
+            return
+
         # layout.label(text="Selected Video: " + context.scene.file_path)           
         layout.prop(data = armature_selector, property="target_armature", text="Target Armature")
         
@@ -134,12 +153,14 @@ def register():
         subtype='FILE_PATH'
     )
     bpy.utils.register_class(OpenMP4File)
+    bpy.utils.register_class(InstallDependencies)
     bpy.utils.register_class(ArmatureSelector)
     bpy.types.Scene.armature_selector = bpy.props.PointerProperty(type=ArmatureSelector)
 
 def unregister():
     bpy.utils.unregister_class(FileSelectorPanel)
-    bpy.utils.unregister_class(OpenMP4File)    
+    bpy.utils.unregister_class(OpenMP4File)
+    bpy.utils.unregister_class(InstallDependencies)
     bpy.utils.unregister_class(ArmatureSelector)
     del bpy.types.Scene.armature_selector
     del bpy.types.Scene.file_path
