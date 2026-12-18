@@ -27,10 +27,12 @@ class RunCapture(bpy.types.Operator):
             self.report({'ERROR'}, "Choose an existing MP4 video")
             return {'CANCELLED'}
         try:
-            read_video_and_set_pose(path, context.scene.armature_selector)
+            warning = read_video_and_set_pose(path, context.scene.armature_selector)
         except RuntimeError as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
+        if warning:
+            self.report({'WARNING'}, warning)
         return {'FINISHED'}
 
 

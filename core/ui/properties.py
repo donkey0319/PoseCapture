@@ -10,6 +10,26 @@ class ArmatureSelector(bpy.types.PropertyGroup):
         update=lambda self, context: map_bones(self, preserve=False),
         poll=lambda self, obj: obj.type == 'ARMATURE'
     )
+    use_root_motion: bpy.props.BoolProperty(
+        name="Root Motion",
+        description="Move the rig with the person, keep its feet on the floor and hold each foot still while it rests. Needs a still camera",
+        default=True
+    )
+    use_travel_depth: bpy.props.BoolProperty(
+        name="Toward / Away",
+        description="Also move the rig toward or away from the camera, estimated from the person's size in the video",
+        default=False
+    )
+    use_smoothing: bpy.props.BoolProperty(
+        name="Smooth",
+        description="Remove jitter from the detected motion with a Butterworth filter",
+        default=True
+    )
+    smoothing_cutoff: bpy.props.FloatProperty(
+        name="Cutoff (2-15 Hz)",
+        description="Lower is smoother, higher keeps more fast motion. Try 6 for normal movement and 8 to 12 for dance or action",
+        default=6, min=2, max=15, precision=1
+    )
     shoulder_R: bpy.props.StringProperty(name="Shoulder R")
     shoulder_L: bpy.props.StringProperty(name="Shoulder L")
     upperarm_R: bpy.props.StringProperty(name="Upperarm R")

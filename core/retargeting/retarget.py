@@ -1,203 +1,200 @@
-"""Turns MediaPipe landmarks into bone rotations and keyframes."""
+"""Applies captured poses to the target armature and keyframes them."""
+import math
+
 import bpy
 import numpy as np
+from mathutils import Quaternion, Vector
 
-from . import constants
-from .bone import Bone
+from . import constants as mp
+from .contact import ContactTracker
+from .floor import Soles, lift_above_floor, settle_on_floor
+from .legs import Leg, pin_feet
+from .mapping import SLOTS
+from .solver import PoseSolver, RigAxes, smoothstep
+from .travel import TravelTracker
 
-
-def convert_mediapipe_output_into_rotation_list(mediapipe_output):
-
-    if mediapipe_output.shape != (39, 5):
-        print("mediapipe_output.shape: ", mediapipe_output.shape)
-        raise ValueError("mediapipe_output.shape != (39, 5), Please check your video!")
-        return
-
-    mediapipe_output = np.array(mediapipe_output)
-    mediapipe_xyz = mediapipe_output[:, 0:3]
-
-    rotate_x = [[1, 0, 0], [0, 0, 1], [0, -1, 0]]
-    for i in range(0, len(mediapipe_xyz)):
-        mediapipe_xyz[i] = np.dot(rotate_x, mediapipe_xyz[i])
-        
-    mediapipe_xyz = np.array(mediapipe_xyz)
-    
-    mediapipe_xyz[:, 1] *= 0.2
-    
-    
-    shoulder_L_rotation = mediapipe_xyz[constants.MP_ELBOW_L] - mediapipe_xyz[constants.MP_SHOULDER_L]
-    shoulder_L_rotation = shoulder_L_rotation / np.linalg.norm(shoulder_L_rotation)
-
-    elbow_L_rotation = mediapipe_xyz[constants.MP_HAND_L] - mediapipe_xyz[constants.MP_ELBOW_L]
-    elbow_L_rotation = elbow_L_rotation / np.linalg.norm(elbow_L_rotation)
-
-    hand_L_midpoint = (mediapipe_xyz[constants.MP_FINGER1_L] + mediapipe_xyz[constants.MP_FINGER2_L]) / 2
-    hand_L_rotation = hand_L_midpoint - mediapipe_xyz[constants.MP_HAND_L]
-    hand_L_rotation = hand_L_rotation / np.linalg.norm(hand_L_rotation)
-
-    hips_L_rotation = mediapipe_xyz[constants.MP_KNEES_L] - mediapipe_xyz[constants.MP_HIPS_L]
-    hips_L_rotation = hips_L_rotation / np.linalg.norm(hips_L_rotation)
-
-    knee_L_rotation = mediapipe_xyz[constants.MP_ANKLE_L] - mediapipe_xyz[constants.MP_KNEES_L]
-    knee_L_rotation = knee_L_rotation / np.linalg.norm(knee_L_rotation)
-
-    foot_L_rotation = mediapipe_xyz[constants.MP_TOE_L] - mediapipe_xyz[constants.MP_ANKLE_L]
-    foot_L_rotation = foot_L_rotation / np.linalg.norm(foot_L_rotation)
+PARENTS_FIRST = ("pelvis", "spine_0", "spine_1", "spine_2", "neck", "head") + tuple(
+    f"{part}_{side}" for side in "LR"
+    for part in ("shoulder", "upperarm", "forearm", "hand", "thigh", "shin", "foot"))
 
 
-    shoulder_R_rotation = mediapipe_xyz[constants.MP_ELBOW_R] - mediapipe_xyz[constants.MP_SHOULDER_R]
-    shoulder_R_rotation = shoulder_R_rotation / np.linalg.norm(shoulder_R_rotation)
+class Retargeter:
+    """Drives one capture: call apply() for each frame, then finish()."""
 
-    elbow_R_rotation = mediapipe_xyz[constants.MP_HAND_R] - mediapipe_xyz[constants.MP_ELBOW_R]
-    elbow_R_rotation = elbow_R_rotation / np.linalg.norm(elbow_R_rotation)
+    def __init__(self, settings):
+        self.armature = settings.target_armature
+        if self.armature.mode == 'EDIT':
+            raise RuntimeError("Leave Edit Mode on the target armature first")
+        self.use_root_motion = settings.use_root_motion
+        self.use_depth = settings.use_travel_depth
 
-    hand_R_midpoint = (mediapipe_xyz[constants.MP_FINGER1_R] + mediapipe_xyz[constants.MP_FINGER2_R]) / 2
-    hand_R_rotation = hand_R_midpoint - mediapipe_xyz[constants.MP_HAND_R]
-    hand_R_rotation = hand_R_rotation / np.linalg.norm(hand_R_rotation)
+        bones = self.armature.pose.bones
+        names = {slot: getattr(settings, slot) for slot in SLOTS}
+        self.bones = {slot: bones[name] for slot, name in names.items() if name in bones}
+        self.rest = {slot: bone.bone.matrix_local.to_quaternion() for slot, bone in self.bones.items()}
+        self.heads = {slot: bone.bone.head_local.copy() for slot, bone in self.bones.items()}
+        self.axes = RigAxes(self.heads)
+        self.solver = PoseSolver(self.axes, {
+            slot: rest @ Vector((0, 1, 0)) for slot, rest in self.rest.items()})
+        self.travel = TravelTracker()
+        self.contacts = ContactTracker()
+        self.travel_frames = []
+        self.posed_frames = []
+        self.last_rotation = {}
 
-    hips_R_rotation = mediapipe_xyz[constants.MP_KNEES_R] - mediapipe_xyz[constants.MP_HIPS_R]
-    hips_R_rotation = hips_R_rotation / np.linalg.norm(hips_R_rotation)
+    def apply(self, frame, time, image_points, world_points, aspect):
+        scene = bpy.context.scene
+        scene.frame_set(frame)
 
-    knee_R_rotation = mediapipe_xyz[constants.MP_ANKLE_R] - mediapipe_xyz[constants.MP_KNEES_R]
-    knee_R_rotation = knee_R_rotation / np.linalg.norm(knee_R_rotation)
+        self.posed_frames.append(frame)
+        deltas = self.solver.solve(world_points)
+        for slot in PARENTS_FIRST:
+            bone = self.bones.get(slot)
+            if bone is None:
+                continue
+            if slot in ("shoulder_L", "shoulder_R"):
+                self._pose_shoulder(slot, frame, world_points)
+            elif slot in deltas:
+                self._rotate(slot, lambda current: deltas[slot] @ self.rest[slot], frame)
 
-    foot_R_rotation = mediapipe_xyz[constants.MP_TOE_R] - mediapipe_xyz[constants.MP_ANKLE_R]
-    foot_R_rotation = foot_R_rotation / np.linalg.norm(foot_R_rotation)
-    
-    
-    root_x_rotation = mediapipe_xyz[constants.MP_HIPS_L] - mediapipe_xyz[constants.MP_HIPS_R]
-    root_x_rotation = root_x_rotation / np.linalg.norm(root_x_rotation)
-    
-    chest_x_rotation = mediapipe_xyz[constants.MP_SHOULDER_L] - mediapipe_xyz[constants.MP_SHOULDER_R]
-    chest_x_rotation = chest_x_rotation / np.linalg.norm(chest_x_rotation)
-    
-    head_x_rotation = mediapipe_xyz[constants.MP_HEAD_L] - mediapipe_xyz[constants.MP_HEAD_R]
-    head_x_rotation = head_x_rotation / np.linalg.norm(head_x_rotation)
-    
-    eyebrow_midpoint = (mediapipe_xyz[constants.MP_HEAD_L] + mediapipe_xyz[constants.MP_HEAD_R]) / 2
-    head_y_rotation = eyebrow_midpoint - mediapipe_xyz[constants.MP_NOSE]
-    head_y_rotation = head_y_rotation / np.linalg.norm(head_y_rotation)
-    
-    return [shoulder_L_rotation, 
-            elbow_L_rotation, 
-            hand_L_rotation, 
-            hips_L_rotation, 
-            knee_L_rotation, 
-            foot_L_rotation, 
-            shoulder_R_rotation, 
-            elbow_R_rotation, 
-            hand_R_rotation, 
-            hips_R_rotation, 
-            knee_R_rotation, 
-            foot_R_rotation,
-            root_x_rotation,
-            chest_x_rotation,
-            head_x_rotation,
-            head_y_rotation
-            ]
+        if self.use_root_motion:
+            samples = len(self.travel.samples)
+            self.travel.add(time, image_points, world_points, aspect)
+            if len(self.travel.samples) > samples:
+                self.travel_frames.append(frame)
+            self.contacts.add(frame, image_points, aspect)
 
-def set_rotation_for_single_bone(target_armature_name, bone_name, vector):    
-    try:
-        bone = Bone(bone_name=bone_name, armature_name=target_armature_name)
-        
-        bone.set_bone_align_to_world_vector(world_vector = vector)  
-        
-        bone.insert_rotation_to_current_keyframe()
-        return
-    
-    except:
-        return
+        if not bpy.app.background:
+            bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
 
-def set_face_direction_for_single_bone(target_armature_name, bone_name, vector):    
-    try:
-        bone = Bone(bone_name=bone_name, armature_name=target_armature_name)
-        
-        bone.set_bone_face_to_world_vector(world_vector = vector)  
-        
-        bone.insert_rotation_to_current_keyframe()
-        return
-    
-    except:
-        return
+    def finish(self):
+        """Keyframe the pelvis location for the whole clip. Returns a warning or None."""
+        if not self.posed_frames or not self.use_root_motion:
+            return None
+        hips = self.bones.get("pelvis")
+        if hips is None or (hips.bone.use_connect and hips.parent):
+            return "Root motion skipped: map Pelvis to a bone that can move freely"
 
-def MP_set_rotation_for_all_bones(armature_selector, mediapipe_output):
-
-    def ease_in_out_lerp(a, b, t):
-        t = t * t * (3 - 2 * t)
-        return a + (b - a) * t
-    
-    def lerp(a, b, t):
-        return a + (b - a) * t
-    
-    rotation_list = convert_mediapipe_output_into_rotation_list(mediapipe_output)
-    
-    spine_rotation_check = mediapipe_output[constants.MP_SHOULDER_R][constants.PRESENCE] > 0.5 and armature_selector.pelvis
-    spine_rotation_check = spine_rotation_check and mediapipe_output[constants.MP_SHOULDER_L][constants.PRESENCE] > 0.5 and armature_selector.spine_0
-    spine_rotation_check = spine_rotation_check and mediapipe_output[constants.MP_HIPS_L][constants.PRESENCE] > 0.5 and armature_selector.spine_1
-    spine_rotation_check = spine_rotation_check and mediapipe_output[constants.MP_HIPS_R][constants.PRESENCE] > 0.5 and armature_selector.spine_2
-    
-    if spine_rotation_check:
-        spine0_vector = lerp(rotation_list[constants.MP_ROOT_ROTATION], rotation_list[constants.MP_CHEST_ROTATION], 0.333)
-        spine1_vector = lerp(rotation_list[constants.MP_ROOT_ROTATION], rotation_list[constants.MP_CHEST_ROTATION], 0.666)
-        set_face_direction_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.pelvis, vector=rotation_list[constants.MP_ROOT_ROTATION])
-        set_face_direction_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.spine_0, vector=spine0_vector)
-        set_face_direction_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.spine_1, vector=spine1_vector)
-        set_face_direction_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.spine_2, vector=rotation_list[constants.MP_CHEST_ROTATION])
-    
-    if mediapipe_output[constants.MP_SHOULDER_L][constants.PRESENCE] > 0.5 and armature_selector.shoulder_L:
-        bone = Bone(bone_name=armature_selector.shoulder_L, armature_name=armature_selector.target_armature.name)
-        if rotation_list[constants.MP_SHOULDER_L_ROTATION][constants.Z] > 0:
-            bone.set_bone_rotation_around_world_space_vector([1, 0, 0], ease_in_out_lerp(0, 45, rotation_list[constants.MP_SHOULDER_L_ROTATION][constants.Z]))
-        elif rotation_list[constants.MP_SHOULDER_L_ROTATION][constants.Z] > -0.2:
-            bone.set_bone_rotation_around_world_space_vector([1, 0, 0], ease_in_out_lerp(0, -30, rotation_list[constants.MP_SHOULDER_L_ROTATION][constants.Z] / 0.2))
+        frames = np.arange(self.posed_frames[0], self.posed_frames[-1] + 1)
+        offsets, warning = self._travel_offsets(frames)
+        feet = [self.bones[slot] for slot in ("foot_L", "foot_R") if slot in self.bones]
+        if feet:
+            offsets, floor_warning = self._stand_on_floor(frames, offsets, feet)
+            warning = warning or floor_warning
         else:
-            bone.set_bone_rotation_around_world_space_vector([1, 0, 0], -30)
-        bone.insert_rotation_to_current_keyframe()
-    if mediapipe_output[constants.MP_SHOULDER_R][constants.PRESENCE] > 0.5 and armature_selector.shoulder_R:
-        bone = Bone(bone_name=armature_selector.shoulder_R, armature_name=armature_selector.target_armature.name)
-        if rotation_list[constants.MP_SHOULDER_R_ROTATION][constants.Z] > 0:
-            bone.set_bone_rotation_around_world_space_vector([1, 0, 0], ease_in_out_lerp(0, 45, rotation_list[constants.MP_SHOULDER_R_ROTATION][constants.Z]))
-        elif rotation_list[constants.MP_SHOULDER_R_ROTATION][constants.Z] > -0.2:
-            bone.set_bone_rotation_around_world_space_vector([1, 0, 0], ease_in_out_lerp(0, -30, rotation_list[constants.MP_SHOULDER_R_ROTATION][constants.Z] / 0.2))
-        else:
-            bone.set_bone_rotation_around_world_space_vector([1, 0, 0], -30)
-        bone.insert_rotation_to_current_keyframe()
-    
-    if mediapipe_output[constants.MP_HEAD_L][constants.PRESENCE] > 0.5 and armature_selector.neck and mediapipe_output[constants.MP_HEAD_R][constants.PRESENCE] > 0.5:
-        set_face_direction_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.head, vector=rotation_list[constants.MP_HEAD_X_ROTATION])
-        set_face_direction_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.neck, vector=(rotation_list[constants.MP_HEAD_X_ROTATION] + rotation_list[constants.MP_CHEST_ROTATION])/2)
-    
-    if mediapipe_output[constants.MP_SHOULDER_L][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.upperarm_L, vector=rotation_list[constants.MP_SHOULDER_L_ROTATION])
-    if mediapipe_output[constants.MP_ELBOW_L][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.forearm_L, vector=rotation_list[constants.MP_ELBOW_L_ROTATION])
-    if mediapipe_output[constants.MP_HAND_L][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.hand_L, vector=rotation_list[constants.MP_HAND_L_ROTATION])
-    if mediapipe_output[constants.MP_HIPS_L][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.thigh_L, vector=rotation_list[constants.MP_HIPS_L_ROTATION])
-    if mediapipe_output[constants.MP_KNEES_L][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.shin_L, vector=rotation_list[constants.MP_KNEE_L_ROTATION])
-    if mediapipe_output[constants.MP_TOE_L][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.foot_L, vector=rotation_list[constants.MP_FOOT_L_ROTATION])
-    if mediapipe_output[constants.MP_SHOULDER_R][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.upperarm_R, vector=rotation_list[constants.MP_SHOULDER_R_ROTATION])
-    if mediapipe_output[constants.MP_ELBOW_R][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.forearm_R, vector=rotation_list[constants.MP_ELBOW_R_ROTATION])
-    if mediapipe_output[constants.MP_HAND_R][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.hand_R, vector=rotation_list[constants.MP_HAND_R_ROTATION])
-    if mediapipe_output[constants.MP_HIPS_R][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.thigh_R, vector=rotation_list[constants.MP_HIPS_R_ROTATION])
-    if mediapipe_output[constants.MP_KNEES_R][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.shin_R, vector=rotation_list[constants.MP_KNEE_R_ROTATION])
-    if mediapipe_output[constants.MP_TOE_R][constants.PRESENCE] > 0.5:
-        set_rotation_for_single_bone(target_armature_name=armature_selector.target_armature.name, bone_name=armature_selector.foot_R, vector=rotation_list[constants.MP_FOOT_R_ROTATION])
-    
+            warning = warning or "Floor skipped: map the foot bones"
 
-def MP_set_rotation_for_all_bones_in_frame(armature_selector, frame_number, mediapipe_output):
-    bpy.context.scene.tool_settings.use_keyframe_insert_auto = True
-    
-    bpy.context.scene.frame_set(frame_number)    
-    
-    MP_set_rotation_for_all_bones(armature_selector, mediapipe_output)
-    
-    bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
+        to_local = self.rest["pelvis"].inverted() if hips.bone.use_local_location else Quaternion()
+        for frame, offset in zip(frames, offsets):
+            hips.location = to_local @ Vector(offset)
+            hips.keyframe_insert(data_path="location", frame=int(frame))
+        bpy.context.scene.frame_set(int(frames[-1]))
+        return warning
+
+    def _travel_offsets(self, frames):
+        still = np.zeros((len(frames), 3))
+        if not self.travel_frames:
+            return still, None
+        offsets = self.travel.offsets(self._rest_leg(), self._rest_torso(), self.use_depth)
+        if offsets is None:
+            return still, "Travel skipped: map the leg bones so the rig can be measured"
+        offsets = np.array([self.axes.from_camera(*offset) for offset in offsets])
+        return np.column_stack([np.interp(frames, self.travel_frames, axis) for axis in offsets.T]), None
+
+    def _stand_on_floor(self, frames, offsets, feet):
+        """Fit the clip to the floor. Returns new pelvis offsets and a warning or None."""
+        leg_length = self._rest_leg() or self.heads["pelvis"].dot(self.axes.up)
+        soles = Soles(self.armature, feet, self.axes, leg_length)
+        legs = self._legs(soles)
+        heights = self._sample_poses(frames, soles, legs) + offsets @ np.array(self.axes.up)
+
+        render = bpy.context.scene.render
+        times = frames * render.fps_base / render.fps
+        settling = settle_on_floor(times, heights, leg_length)
+        if not legs or len(frames) < 2 or not self.travel_frames:
+            rise = settling + lift_above_floor(times, heights + settling)
+            warning = "Feet not pinned: map both thighs, shins and feet" if not legs else None
+            return offsets + np.outer(rise, self.axes.up), warning
+
+        resting = self.contacts.resting(frames, times, self.travel.metres_per_width(times))
+        offsets, rotations = pin_feet(
+            legs, self.axes, soles.floor, times, offsets + np.outer(settling, self.axes.up), resting)
+        for side, leg_rotations in zip(legs, rotations):
+            self._key_leg(side, frames, leg_rotations)
+        return offsets, None
+
+    def _legs(self, soles):
+        legs = {}
+        for side in "LR":
+            bones = [self.bones.get(f"{part}_{side}") for part in ("thigh", "shin", "foot")]
+            if not all(bones) or not Leg.is_supported(bones):
+                return {}
+            legs[side] = Leg(bones, soles.points[soles.feet.index(bones[2])])
+        return legs
+
+    def _key_leg(self, side, frames, rotations):
+        slots = [f"{part}_{side}" for part in ("thigh", "shin", "foot")]
+        for slot in slots:
+            self.last_rotation.pop(slot, None)
+        for frame, frame_rotations in zip(frames, rotations):
+            for slot, rotation in zip(slots, frame_rotations):
+                self._keep_interpolation_short(slot, rotation)
+                self.bones[slot].rotation_quaternion = rotation
+                self.bones[slot].keyframe_insert(data_path="rotation_quaternion", frame=int(frame))
+
+    def _sample_poses(self, frames, soles, legs):
+        """Record the legs and the height of the lowest sole, as if the pelvis had not moved."""
+        hips = self.bones["pelvis"]
+        heights = []
+        for frame in frames:
+            bpy.context.scene.frame_set(int(frame))
+            origin = hips.head - self.heads["pelvis"]
+            heights.append(soles.lowest() - origin.dot(self.axes.up) - soles.floor)
+            for leg in legs.values():
+                leg.sample(origin)
+        return np.array(heights)
+
+    def _rotate(self, slot, get_orientation, frame):
+        bone = self.bones[slot]
+        bone.rotation_quaternion = (1, 0, 0, 0)
+        bpy.context.view_layer.update()
+        current = bone.matrix.to_quaternion()
+        rotation = current.inverted() @ get_orientation(current)
+        self._keep_interpolation_short(slot, rotation)
+        bone.rotation_quaternion = rotation
+        bone.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+
+    def _keep_interpolation_short(self, slot, rotation):
+        last = self.last_rotation.get(slot)
+        if last and rotation.dot(last) < 0:
+            rotation.negate()
+        self.last_rotation[slot] = rotation
+
+    def _pose_shoulder(self, slot, frame, points):
+        side = slot[-1]
+        shoulder = getattr(mp, f"SHOULDER_{side}")
+        if points[shoulder][3] <= mp.MIN_VISIBILITY:
+            return
+        arm = Vector(points[getattr(mp, f"ELBOW_{side}")][:3]) - Vector(points[shoulder][:3])
+        if arm.length < 1e-6:
+            return
+        height = -arm.normalized().y
+        if height > 0:
+            degrees = 45 * smoothstep(0, 1, height)
+        else:
+            degrees = -30 * smoothstep(0, 0.2, -height)
+        tilt = Quaternion(self.axes.left, math.radians(degrees))
+        self._rotate(slot, lambda current: tilt @ current, frame)
+
+    def _rest_leg(self):
+        for side in "LR":
+            joints = [self.heads.get(f"{part}_{side}") for part in ("thigh", "shin", "foot")]
+            if all(joints):
+                return (joints[1] - joints[0]).length + (joints[2] - joints[1]).length
+        return None
+
+    def _rest_torso(self):
+        joints = [self.heads.get(slot) for slot in ("upperarm_L", "upperarm_R", "thigh_L", "thigh_R")]
+        if not all(joints):
+            return None
+        return ((joints[0] + joints[1]) - (joints[2] + joints[3])).length / 2
