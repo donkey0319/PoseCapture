@@ -1,11 +1,8 @@
-# Define Constants here
-
 X = 0
 Y = 1
 Z = 2
 PRESENCE = 3
 
-# Body Position Indices:
 MP_NOSE = 0
 MP_HEAD_L = 1
 MP_HEAD_R = 4
@@ -34,7 +31,6 @@ MP_ANKLE_R = 28
 MP_HEEL_R = 30
 MP_TOE_R = 32
 
-# Rotation Indices for return rotation list
 MP_SHOULDER_L_ROTATION = 0
 MP_ELBOW_L_ROTATION = 1
 MP_HAND_L_ROTATION = 2

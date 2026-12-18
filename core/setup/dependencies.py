@@ -14,8 +14,6 @@ import urllib.request
 
 import bpy
 
-# mediapipe pulls in OpenCV (opencv-contrib-python) itself. Don't add
-# opencv-python next to it: both provide the same cv2 module.
 PACKAGES = ["mediapipe>=1.4,<2"]
 
 MODEL_URL = (
@@ -29,7 +27,6 @@ def data_dir():
 
 
 def packages_dir():
-    # Compiled packages only work with the Python version they were installed for.
     return os.path.join(data_dir(), "python%d.%d" % sys.version_info[:2])
 
 
@@ -38,7 +35,6 @@ def model_path():
 
 
 def add_packages_to_path():
-    # Appended, not prepended, so that Blender's bundled numpy takes priority.
     path = packages_dir()
     if os.path.isdir(path) and path not in sys.path:
         sys.path.append(path)
@@ -73,7 +69,6 @@ def install():
                            "--target", packages_dir()] + PACKAGES)
 
     if not os.path.isfile(model_path()):
-        # Download to a temporary name so an interrupted download is not used.
         partial = model_path() + ".part"
         urllib.request.urlretrieve(MODEL_URL, partial)
         os.replace(partial, model_path())

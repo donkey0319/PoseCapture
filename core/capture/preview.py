@@ -1,4 +1,4 @@
-"""Shows the preview window. execute_file.py runs this as a separate process.
+"""Shows the preview window. video.py runs this as a separate process.
 
 OpenCV's window libraries (Qt) can crash Blender on Linux when they are loaded
 into the same process, so the window has to live outside of it.
